@@ -5,30 +5,75 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  actions: read # to find what an earlier run of the pull request passed
 
 jobs:
   build-and-test:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # What the change needs, leaving out what already passed for this pull request: after a merge,
+      # the push finds nothing left. Nothing below runs when that is nothing.
+      - id: affected
+        uses: TracqiTechnology/Skyhook/affected@v0
+        with:
+          tools: gradle
+          run: "false"
 
       - name: Set up JDK 17
+        if: steps.affected.outputs.needed == 'true'
         uses: actions/setup-java@v4
         with:
           java-version: '17'
           distribution: 'zulu'
 
+      # The cache is saved by a run of master that ran Gradle. The expression is read again when the
+      # job ends, so a run with nothing to do cannot save an empty cache over a good one.
       - name: Setup Gradle
+        if: steps.affected.outputs.needed == 'true'
         uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/master' || env.GRADLE_RAN != 'true' }}
 
-      - name: Run tests
-        run: ./gradlew :fsensor:allTests
+      # One Gradle run: the compiles and tests that reach the change, the iOS tests when the change
+      # reaches iOS code, and each release artifact only when its inputs changed.
+      - name: Build and test what the change needs
+        if: steps.affected.outputs.needed == 'true'
+        env:
+          PLAN_FILE: ${{ steps.affected.outputs.file }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          changed=$(jq -r '.changed[]' "$PLAN_FILE")
+          touched() { [ "$EVENT" = workflow_dispatch ] || grep -qE "$1" <<< "$changed"; }
+          build='\.gradle\.kts$|^gradle/|gradle\.properties$|^gradlew|^\.github/workflows/ci\.yml$'
+          library="^fsensor/src/(common|android|native|apple|ios)Main/|$build"
+          tasks=()
+          while read -r task; do tasks+=("$task"); done < <(jq -r '.projects[] | (.build_commands[], .test_commands[]) | .[] | select(startswith(":"))' "$PLAN_FILE")
+          if touched "^fsensor/src/(common|native|apple|ios)[A-Za-z]*/|$build"; then
+            tasks+=(:fsensor:iosSimulatorArm64Test)
+          fi
+          if touched "$library"; then
+            tasks+=(:fsensor:assembleRelease :fsensor:assembleFSensorReleaseXCFramework)
+          fi
+          if touched "^fsensorapp/|$library"; then
+            tasks+=(:fsensorapp:assembleDebug)
+          fi
+          if [ ${#tasks[@]} -eq 0 ]; then echo "Nothing for Gradle to do."; exit 0; fi
+          echo "GRADLE_RAN=true" >> "$GITHUB_ENV"
+          ./gradlew "${tasks[@]}" --continue
 
-      - name: Build Android release
-        run: ./gradlew :fsensor:assembleRelease
-
-      - name: Build XCFramework
-        run: ./gradlew :fsensor:assembleFSensorReleaseXCFramework
-
-      - name: Build demo app
-        run: ./gradlew :fsensorapp:assembleDebug
+      - uses: TracqiTechnology/Skyhook/affected/passed@v0
+        if: steps.affected.outputs.needed == 'true'
+        with:
+          record: ${{ steps.affected.outputs.record }}
