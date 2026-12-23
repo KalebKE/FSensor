@@ -16,39 +16,29 @@ permissions:
   actions: read # to find what an earlier run of the pull request passed
 
 jobs:
-  build-and-test:
-    runs-on: macos-15
+  # On Linux, so that a push with nothing left to do, which is what a merge is, needs no Mac.
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tasks: ${{ steps.tasks.outputs.tasks }}
+      record: ${{ steps.affected.outputs.record }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
       # What the change needs, leaving out what already passed for this pull request: after a merge,
-      # the push finds nothing left. Nothing below runs when that is nothing.
+      # the push finds nothing left.
       - id: affected
         uses: TracqiTechnology/Skyhook/affected@v0
         with:
           tools: gradle
           run: "false"
 
-      - name: Set up JDK 17
-        if: steps.affected.outputs.needed == 'true'
-        uses: actions/setup-java@v4
-        with:
-          java-version: '17'
-          distribution: 'zulu'
-
-      # The cache is saved by a run of master that ran Gradle. The expression is read again when the
-      # job ends, so a run with nothing to do cannot save an empty cache over a good one.
-      - name: Setup Gradle
-        if: steps.affected.outputs.needed == 'true'
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          cache-read-only: ${{ github.ref != 'refs/heads/master' || env.GRADLE_RAN != 'true' }}
-
-      # One Gradle run: the compiles and tests that reach the change, the iOS tests when the change
-      # reaches iOS code, and each release artifact only when its inputs changed.
-      - name: Build and test what the change needs
+      # The compiles and tests that reach the change, the iOS tests when the change reaches iOS
+      # code, and each release artifact only when its inputs changed.
+      - name: Gradle tasks for what the change needs
+        id: tasks
         if: steps.affected.outputs.needed == 'true'
         env:
           PLAN_FILE: ${{ steps.affected.outputs.file }}
@@ -69,11 +59,32 @@ jobs:
           if touched "^fsensorapp/|$library"; then
             tasks+=(:fsensorapp:assembleDebug)
           fi
-          if [ ${#tasks[@]} -eq 0 ]; then echo "Nothing for Gradle to do."; exit 0; fi
-          echo "GRADLE_RAN=true" >> "$GITHUB_ENV"
-          ./gradlew "${tasks[@]}" --continue
+          echo "tasks=${tasks[*]}" | tee -a "$GITHUB_OUTPUT"
+
+  build-and-test:
+    needs: plan
+    if: needs.plan.outputs.tasks != ''
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'zulu'
+
+      # The cache is saved by a run of master.
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/master' }}
+
+      - name: Build and test what the change needs
+        env:
+          TASKS: ${{ needs.plan.outputs.tasks }}
+        run: ./gradlew $TASKS --continue
 
       - uses: TracqiTechnology/Skyhook/affected/passed@v0
-        if: steps.affected.outputs.needed == 'true'
         with:
-          record: ${{ steps.affected.outputs.record }}
+          record: ${{ needs.plan.outputs.record }}
